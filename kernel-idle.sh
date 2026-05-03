@@ -120,86 +120,54 @@ else
     echo "kernel-idle: Startup Config [$CONFIG_SOURCE] -> AC[Disp:$((AC_DPMS / 60))m | Susp:$((AC_SUSPEND / 60))m] BAT[Disp:$((BAT_DPMS / 60))m | Susp:$((BAT_SUSPEND / 60))m] LOW[Disp:$((LOWBAT_DPMS / 60))m | Susp:$((LOWBAT_SUSPEND / 60))m] (User: $HUMAN_USER)"
 fi
 
+# Detect desktop chassis once at startup to handle UPS-backed desktops correctly
+CHASSIS_TYPE=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)
+case "$CHASSIS_TYPE" in
+    3|4|5|6|7|15|16|17|23|24) IS_DESKTOP=1 ;;
+    *) IS_DESKTOP=0 ;;
+esac
+
+# Detect which greeter is installed: PLM (plasmalogin) or SDDM (sddm)
+detect_greeter_user() {
+    for u in plasmalogin sddm; do
+        if id -u "$u" >/dev/null 2>&1; then
+            echo "$u"; return 0
+        fi
+    done
+    return 1
+}
+GREETER_USER=$(detect_greeter_user) || {
+    echo "kernel-idle: ERROR - no known greeter user (plasmalogin/sddm) found"; exit 1; }
+echo "kernel-idle: Detected greeter user: $GREETER_USER"
+
 # --- DISPLAY HARDWARE CONTROL ---
+
+DPMS_SCRIPT="/usr/local/bin/kde-dpms.py"
+
+# Runs kde-dpms.py inside the active greeter's Wayland session (sddm or plasmalogin).
+run_dpms() {
+    local greeter_uid runtime wayland_display
+    greeter_uid=$(id -u "$GREETER_USER" 2>/dev/null) || return 1
+    runtime="/run/user/$greeter_uid"
+    [ -d "$runtime" ] || return 1
+    wayland_display=$(basename "$(ls -1 "$runtime"/wayland-* 2>/dev/null | grep -v '\.lock$' | head -n1)" 2>/dev/null)
+    [ -n "$wayland_display" ] || return 1
+    runuser -u "$GREETER_USER" -- env \
+        XDG_RUNTIME_DIR="$runtime" \
+        WAYLAND_DISPLAY="$wayland_display" \
+        python3 "$DPMS_SCRIPT" "$1" >/dev/null 2>&1
+}
+
 turn_off_display() {
-    # 1. Save current Virtual Terminal (VT) and switch to isolated VT 8
-    CURRENT_VT=$(cat /sys/class/tty/tty0/active 2>/dev/null | tr -dc '0-9')
-    [ -z "$CURRENT_VT" ] && CURRENT_VT=1
-
-    if [ "$CURRENT_VT" != "8" ]; then
-        echo "$CURRENT_VT" > "$STATE_DIR/saved_vt"
-        if chvt 8 2>/dev/null; then
-            sleep 0.1
-            printf "\033c\033[2J\033[?25l" > /dev/tty8 2>/dev/null
-            setterm -blank force -powersave powerdown -powerdown 0 < /dev/tty8 2>/dev/null
-        fi
+    if run_dpms off; then
+        echo "kernel-idle: Display off via org_kde_kwin_dpms."
+    else
+        echo "kernel-idle: WARNING - DPMS off failed; display may remain on."
     fi
-
-    # 2. Issue graceful VESA blanking (4 = Deep Powerdown, 1 = Normal Blank fallback)
-    for fb in /sys/class/graphics/fb*/blank; do
-        [ -e "$fb" ] && { echo 4 > "$fb" 2>/dev/null || echo 1 > "$fb" 2>/dev/null; }
-    done
-
-    # 3. Save current brightness and cut physical LED power
-    for bl in /sys/class/backlight/*; do
-        if [ -d "$bl" ]; then
-            CURRENT_B=$(cat "$bl/brightness" 2>/dev/null)
-            if [ -n "$CURRENT_B" ] && [ "$CURRENT_B" -gt 0 ]; then
-                echo "$CURRENT_B" > "$STATE_DIR/$(basename $bl)_saved_brightness"
-            fi
-            echo 0 > "$bl/brightness" 2>/dev/null
-        fi
-    done
 }
 
 turn_on_display() {
-    # 1. Restore LED backlight with compositor override protection
-    for bl in /sys/class/backlight/*; do
-        SAVED_FILE="$STATE_DIR/$(basename $bl)_saved_brightness"
-        if [ -f "$SAVED_FILE" ]; then
-            SAVED_B=$(cat "$SAVED_FILE")
-            MAX_B=$(cat "$bl/max_brightness" 2>/dev/null)
-
-            # Bounds checking to prevent kernel errors
-            if [ -n "$MAX_B" ] && [ "$SAVED_B" -gt "$MAX_B" ]; then
-                SAVED_B="$MAX_B"
-            fi
-
-            echo "$SAVED_B" > "$bl/brightness" 2>/dev/null
-
-            # Clear existing background enforcers
-            if [ -f "$STATE_DIR/override.pid" ]; then
-                kill -9 $(cat "$STATE_DIR/override.pid") 2>/dev/null || true
-            fi
-
-            # Background loop to enforce brightness state against KDE interventions
-            (
-                echo $BASHPID > "$STATE_DIR/override.pid"
-                for i in {1..3}; do
-                    sleep 1
-                    echo "$SAVED_B" > "$bl/brightness" 2>/dev/null || true
-                done
-                rm -f "$STATE_DIR/override.pid"
-            ) &
-        fi
-    done
-
-    # 2. Unblank VESA (0 = Normal Display)
-    for fb in /sys/class/graphics/fb*/blank; do
-        [ -e "$fb" ] && echo 0 > "$fb" 2>/dev/null
-    done
-
-    # 3. Restore original Virtual Terminal
-    if [ -f "$STATE_DIR/saved_vt" ]; then
-        TARGET_VT=$(cat "$STATE_DIR/saved_vt")
-        ACTIVE_VT=$(cat /sys/class/tty/tty0/active 2>/dev/null | tr -dc '0-9')
-        if [ -n "$TARGET_VT" ] && [ "$ACTIVE_VT" != "$TARGET_VT" ]; then
-            chvt "$TARGET_VT" 2>/dev/null
-        fi
-    fi
-
-    # 4. Restore cursor visibility
-    printf "\033[?25h" > /dev/tty8 2>/dev/null
+    run_dpms on || true
 }
 
 # --- LIFECYCLE MANAGEMENT ---
@@ -238,8 +206,14 @@ while true; do
         # 2. Dynamic Power & Battery State Detection
         POWER_STATE=$(grep -h . /sys/class/power_supply/A*/online 2>/dev/null | head -n1)
         [ -z "$POWER_STATE" ] && POWER_STATE=$(grep -h . /sys/class/power_supply/*/online 2>/dev/null | head -n1)
+        HAS_BATTERY=$(ls -d /sys/class/power_supply/BAT* 2>/dev/null | head -n1)
 
-        if [ -z "$POWER_STATE" ] || [ "$POWER_STATE" = "0" ]; then
+        if [ "$IS_DESKTOP" -eq 1 ] && [ -z "$HAS_BATTERY" ]; then
+            # Desktop with no exposed battery (UPS managed via NUT or hidden) — always AC
+            DISPLAY_TIMEOUT=$AC_DPMS
+            SUSPEND_TIMEOUT=$AC_SUSPEND
+            CURRENT_PROFILE="AC"
+        elif [ -n "$HAS_BATTERY" ] && { [ -z "$POWER_STATE" ] || [ "$POWER_STATE" = "0" ]; }; then
             BAT_CAP=$(grep -h . /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n 1)
             # Low Battery threshold enforced at 20%
             if [ -n "$BAT_CAP" ] && [ "$BAT_CAP" -le 20 ]; then
@@ -261,7 +235,8 @@ while true; do
 
         # SCENARIO 1: Script took control due to user logoff (Physical Input Event)
         if [ "$JUST_TOOK_CONTROL" -eq 1 ]; then
-            echo "kernel-idle: No active user session (SDDM). Took control with '$CURRENT_PROFILE' profile. Timer starting fresh at 0s -> Display: $((DISPLAY_TIMEOUT / 60))m, Suspend: $((SUSPEND_TIMEOUT / 60))m"
+            echo "kernel-idle: No active user session ($GREETER_USER). Took control with '$CURRENT_PROFILE' profile. Timer starting fresh at 0s -> Display: $((DISPLAY_TIMEOUT / 60))m, Suspend: $((SUSPEND_TIMEOUT / 60))m"
+            turn_on_display
             IDLE_TIME=0
             LAST_LOG_PROFILE="$CURRENT_PROFILE"
         fi
@@ -299,20 +274,8 @@ while true; do
                 echo "kernel-idle: Suspend idle timeout ($((SUSPEND_TIMEOUT / 60))m) reached. Preparing for suspend."
                 sync
 
-                # Pre-suspend environment restore to prevent Wayland crashes
-                if [ -f "$STATE_DIR/saved_vt" ]; then
-                    TARGET_VT=$(cat "$STATE_DIR/saved_vt")
-                    ACTIVE_VT=$(cat /sys/class/tty/tty0/active 2>/dev/null | tr -dc '0-9')
-                    [ -n "$TARGET_VT" ] && [ "$ACTIVE_VT" != "$TARGET_VT" ] && chvt "$TARGET_VT" 2>/dev/null
-                    sleep 0.5
-                fi
-
-                for bl in /sys/class/backlight/*; do
-                    SAVED_FILE="$STATE_DIR/$(basename $bl)_saved_brightness"
-                    if [ -f "$SAVED_FILE" ]; then
-                        cat "$SAVED_FILE" > "$bl/brightness" 2>/dev/null
-                    fi
-                done
+                # Restore display before suspend so the greeter is in a sane state on resume
+                turn_on_display
 
                 # Execute kernel suspend safely without wall messages
                 systemctl suspend --no-wall
